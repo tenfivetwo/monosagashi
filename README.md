@@ -72,6 +72,12 @@ node tools/make-icons.mjs
 | onnxruntime-web | 1.22.0 | MIT（`vendor/ort/LICENSE`） | `vendor/ort` |
 | DINOv2 small（onnx-community の ONNX 版 `model_quantized.onnx`） | SHA-256 `C179F8F7F592449C4C1BCA4CD124A7538021428C5FFB89AFDE9503935B197EFB` | Apache-2.0（`model/LICENSE`、出どころは `model/README.md`） | `model` |
 
+## 著作権
+
+© 2026 tenfivetwo. All rights reserved.（著作権は放棄していません）
+
+この表示は、このアプリのために作った部分（`vendor/` と `model/` 以外のすべて）に付けています。上の表の部品は、それぞれの作者とライセンスに従います。詳しくは [LICENSE](LICENSE)。
+
 ## 判定の試験
 
 `test/bench.html`（開発用）。品物を切り抜いて部屋の写真へ貼り、見つけられるか・品物がないのに反応しないかを数える。

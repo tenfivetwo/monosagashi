@@ -1,0 +1,23 @@
+Copyright (c) 2026 tenfivetwo. All rights reserved.
+
+This notice covers the parts written for this app: everything in this
+repository except the vendor/ and model/ folders.
+
+The bundled third-party components keep their own authors and licenses:
+
+- vendor/ort/  onnxruntime-web 1.22.0 (Microsoft Corporation)
+               MIT License. See vendor/ort/LICENSE.
+- model/       DINOv2 small, ONNX conversion by onnx-community
+               (original model by Meta Platforms, Inc.)
+               Apache License 2.0. See model/LICENSE and model/README.md.
+
+---
+
+© 2026 tenfivetwo. 著作権は放棄していません。
+
+この表示は、このアプリのために作った部分（vendor/ と model/ のフォルダ以外のすべて）に付けています。
+
+同梱している部品は、それぞれの作者とライセンスに従います。
+
+- vendor/ort/：onnxruntime-web 1.22.0（Microsoft）、MIT ライセンス。vendor/ort/LICENSE を参照
+- model/：DINOv2 small（元のモデルは Meta、ONNX 形式への変換は onnx-community）、Apache License 2.0。model/LICENSE と model/README.md を参照
