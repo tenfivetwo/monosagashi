@@ -1,8 +1,9 @@
 // 画面の動き。判定そのものは scan.js / matcher.js にある。
 import { loadEngine } from './engine.js';
-import { embedView, embedNegative, buildProfile, scanRegion, WHOLE_LONG } from './scan.js';
-import { SENSITIVITY, thresholdFor } from './matcher.js';
-import { listItems, getItem, saveItem, deleteItem } from './store.js';
+import { embedView, embedNegative, scanRegion, WHOLE_LONG } from './scan.js';
+import { makeProfile } from './profile.js';
+import { SENSITIVITY, thresholdFor, MAX_NEGATIVES } from './matcher.js';
+import { listItems, getItem, saveItem, updateItem, deleteItem } from './store.js';
 import { toBackup, parseBackup, backupFileName } from './backup.js';
 
 const FULL = { x: 0, y: 0, w: 1, h: 1 };
@@ -17,7 +18,11 @@ const PHOTO_LONG = 1024;
 
 const $ = (id) => document.getElementById(id);
 const screens = ['home', 'register', 'shoot', 'crop', 'search'];
-function show(name) { for (const s of screens) $(s).hidden = s !== name; }
+let moves = 0; // 画面を移った回数。待っている間に別の画面へ移ったかを見分ける
+function show(name) {
+  moves++;
+  for (const s of screens) $(s).hidden = s !== name;
+}
 
 let toastTimer = 0;
 function toast(msg) {
@@ -45,9 +50,17 @@ async function ensureEngine() {
 }
 
 // ---------- 一覧 ----------
-async function renderHome() {
+function renderHome() {
   show('home');
+  return refreshHome();
+}
+
+let homeTurn = 0;
+async function refreshHome() {
+  const turn = ++homeTurn;
+  dropPrepared();
   const items = await listItems();
+  if (turn !== homeTurn) return;
   const ul = $('items');
   ul.textContent = '';
   $('empty').hidden = items.length > 0;
@@ -56,8 +69,13 @@ async function renderHome() {
     li.className = 'item';
     const img = document.createElement('img');
     img.alt = '';
-    img.src = URL.createObjectURL(item.photos[0].blob);
-    img.onload = () => URL.revokeObjectURL(img.src);
+    // 写真がこわれていても、その品物だけ絵なしで出す
+    const first = item.photos.find((p) => p && p.blob instanceof Blob);
+    if (first) {
+      img.src = URL.createObjectURL(first.blob);
+      img.onload = () => URL.revokeObjectURL(img.src);
+      img.onerror = () => { URL.revokeObjectURL(img.src); img.removeAttribute('src'); };
+    }
     const body = document.createElement('div');
     body.className = 'itemBody';
     const name = document.createElement('div');
@@ -65,7 +83,7 @@ async function renderHome() {
     name.textContent = item.name;
     const sub = document.createElement('div');
     sub.className = 'itemSub';
-    const learned = item.photos.filter((p) => p.learned).length;
+    const learned = item.photos.filter((p) => p && p.learned).length;
     sub.textContent = '写真 ' + (item.photos.length - learned) + ' 枚' + (learned ? '・覚えた姿 ' + learned + ' 枚' : '');
     const edit = document.createElement('button');
     edit.type = 'button';
@@ -84,7 +102,7 @@ async function renderHome() {
     del.onclick = async () => {
       if (!window.confirm('「' + item.name + '」を削除しますか？')) return;
       await deleteItem(item.id);
-      renderHome();
+      refreshHome();
     };
     const go = document.createElement('button');
     go.type = 'button';
@@ -98,10 +116,11 @@ async function renderHome() {
 }
 
 // ---------- 登録 ----------
+// photos は画面に並べる写真、removed は外した登録済みの写真の目印（photoKey）
 let draft = null;
 
 function startRegister() {
-  draft = { item: null, photos: [], changed: false };
+  draft = { item: null, photos: [], removed: [], changed: false, saving: false };
   $('regTitle').textContent = '品物の登録';
   $('regName').value = '';
   renderDraft();
@@ -110,27 +129,35 @@ function startRegister() {
 
 // 登録済みの品物に写真を足す・外す。前からある写真の読み取り結果はそのまま使う
 async function startEdit(id) {
+  const from = moves;
   const item = await getItem(id);
   if (!item) { toast('品物が見つかりません。'); return; }
   const photos = [];
-  for (let i = 0; i < item.photos.length; i++) {
-    const p = item.photos[i];
+  for (const p of item.photos) {
     let thumb = '';
     try {
       const bmp = await createImageBitmap(p.blob);
       thumb = makeThumb(bmp, bmp.width, bmp.height, p.box);
       bmp.close();
     } catch { /* 見本が作れなくても続ける */ }
-    photos.push({ saved: p, view: item.views[i], thumb, learned: !!p.learned });
+    photos.push({ saved: p, thumb, learned: !!p.learned });
   }
-  draft = { item, photos, changed: false };
+  if (from !== moves) return; // 待っている間に別の画面へ移った
+  draft = { item, photos, removed: [], changed: false, saving: false };
   $('regTitle').textContent = '写真を足す・直す';
   $('regName').value = item.name;
   renderDraft();
   show('register');
 }
 
+// 登録済みの写真を見分ける目印。読み直した品物の中から、外した写真を探すのに使う
+function photoKey(p) {
+  const { x, y, w, h } = p.box;
+  return [p.blob ? p.blob.size : 0, x, y, w, h, p.at || 0].join('|');
+}
+
 function renderDraft() {
+  const { saving } = draft;
   const wrap = $('regPhotos');
   wrap.textContent = '';
   draft.photos.forEach((p, i) => {
@@ -138,7 +165,7 @@ function renderDraft() {
     d.className = 'thumb';
     const img = document.createElement('img');
     img.alt = (i + 1) + '枚目' + (p.learned ? '（見つけたときに覚えた姿）' : '');
-    img.src = p.thumb;
+    if (p.thumb) img.src = p.thumb;
     if (p.learned) {
       d.classList.add('learned');
       const tag = document.createElement('span');
@@ -150,16 +177,25 @@ function renderDraft() {
     x.type = 'button';
     x.textContent = '×';
     x.setAttribute('aria-label', (i + 1) + '枚目を外す');
-    x.onclick = () => { draft.photos.splice(i, 1); draft.changed = true; renderDraft(); };
+    x.disabled = saving;
+    x.onclick = () => {
+      if (p.saved) draft.removed.push(photoKey(p.saved));
+      draft.photos.splice(i, 1);
+      draft.changed = true;
+      renderDraft();
+    };
     d.append(img, x);
     wrap.append(d);
   });
   const learned = draft.photos.filter((p) => p.learned).length;
   const n = draft.photos.length - learned; // 自分で撮った写真の数
   const added = draft.photos.filter((p) => !p.saved).length;
-  $('regSave').disabled = draft.photos.length === 0;
-  $('regCamera').disabled = n >= MAX_PHOTOS;
-  $('regPick').disabled = n >= MAX_PHOTOS;
+  // 読み取り中は、保存する中身と画面がずれないように全部止める
+  $('regBack').disabled = saving;
+  $('regName').disabled = saving;
+  $('regSave').disabled = saving || draft.photos.length === 0;
+  $('regCamera').disabled = saving || n >= MAX_PHOTOS;
+  $('regPick').disabled = saving || n >= MAX_PHOTOS;
   $('regLearned').hidden = learned === 0;
   $('regHint').textContent = n >= MAX_PHOTOS
     ? '写真は ' + MAX_PHOTOS + ' 枚までです。足すときは、どれかを × で外してください。'
@@ -176,24 +212,34 @@ function renderDraft() {
 let stream = null;
 let torchOn = false;
 
-async function openCamera(video) {
+function stopTracks(s) { for (const t of s.getTracks()) t.stop(); }
+
+// wanted()：許可を待つ間に「やめる」などで要らなくなっていないか。要らなければ、開いたカメラだけ止めて null を返す
+async function openCamera(video, wanted) {
   stopCamera();
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     throw new Error('この環境ではカメラを使えません（https で開く必要があります）');
   }
-  stream = await navigator.mediaDevices.getUserMedia({
+  const mine = await navigator.mediaDevices.getUserMedia({
     audio: false,
     video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
   });
-  video.srcObject = stream;
+  if (!wanted()) { stopTracks(mine); return null; }
+  stopCamera();
+  stream = mine;
+  video.srcObject = mine;
   await video.play().catch(() => {});
-  return stream;
+  if (stream !== mine) return null;
+  if (!wanted()) { stopCamera(); return null; }
+  return mine;
 }
 
 function stopCamera() {
-  if (stream) for (const t of stream.getTracks()) t.stop();
+  if (stream) stopTracks(stream);
   stream = null;
   torchOn = false;
+  $('torch').hidden = true;
+  $('torch').textContent = 'ライト';
   $('shootVideo').srcObject = null;
   $('searchVideo').srcObject = null;
 }
@@ -206,9 +252,12 @@ function cameraMessage(e) {
 
 async function openShoot() {
   show('shoot');
+  const here = moves;
+  const wanted = () => here === moves; // 「やめる」を押すと画面が移る
   try {
-    await openCamera($('shootVideo'));
+    await openCamera($('shootVideo'), wanted);
   } catch (e) {
+    if (!wanted()) return;
     stopCamera();
     show('register');
     toast(cameraMessage(e) + ' 「写真を選ぶ」も使えます。');
@@ -234,12 +283,21 @@ function openCrop(photoCanvas) {
     drag: null,
   };
   show('crop');
+  layoutCrop();
+}
+
+// 空いている広さに合わせて絵の大きさを決める。スマホの向きが変わったときにも呼ぶ
+function layoutCrop() {
+  const { photo } = cropState;
   const c = $('cropCanvas');
-  const maxW = Math.min(window.innerWidth - 32, 640);
-  const maxH = window.innerHeight - 240;
-  const s = Math.min(maxW / photoCanvas.width, maxH / photoCanvas.height);
-  c.width = Math.round(photoCanvas.width * s);
-  c.height = Math.round(photoCanvas.height * s);
+  const page = c.parentElement;
+  const maxW = Math.min(page.clientWidth - 32, 640);
+  const full = page.clientHeight - 32;
+  const withNote = full - $('cropNote').offsetHeight - 32;
+  const maxH = Math.max(200, withNote >= 260 ? withNote : full); // 狭いときは絵を優先し、説明は下へ送る
+  const s = Math.min(maxW / photo.width, maxH / photo.height);
+  c.width = Math.max(1, Math.round(photo.width * s));
+  c.height = Math.max(1, Math.round(photo.height * s));
   drawCrop();
 }
 
@@ -323,20 +381,22 @@ function setupCropEvents() {
       x1 = Math.max(0, Math.min(1, x1));
       y0 = Math.max(0, Math.min(1, y0));
       y1 = Math.max(0, Math.min(1, y1));
-      cropState.box = {
-        x: Math.min(x0, x1), y: Math.min(y0, y1),
-        w: Math.max(0.02, Math.abs(x1 - x0)), h: Math.max(0.02, Math.abs(y1 - y0)),
-      };
+      const w = Math.max(0.02, Math.abs(x1 - x0));
+      const h = Math.max(0.02, Math.abs(y1 - y0));
+      cropState.box = { x: Math.min(x0, x1, 1 - w), y: Math.min(y0, y1, 1 - h), w, h };
     }
     drawCrop();
   });
   const end = () => { if (cropState) cropState.drag = null; };
   c.addEventListener('pointerup', end);
   c.addEventListener('pointercancel', end);
+  window.addEventListener('resize', () => { if (cropState && !$('crop').hidden) layoutCrop(); });
 }
 
 function canvasToBlob(c, q) {
-  return new Promise((res) => c.toBlob(res, 'image/jpeg', q));
+  return new Promise((resolve, reject) => {
+    c.toBlob((blob) => { if (blob) resolve(blob); else reject(new Error('写真を作れませんでした')); }, 'image/jpeg', q);
+  });
 }
 
 // 枠のあたりを正方形に切り抜いた小さな見本
@@ -354,7 +414,8 @@ function makeThumb(source, srcW, srcH, box) {
   return t.toDataURL('image/jpeg', 0.8);
 }
 
-async function acceptCrop() {
+function acceptCrop() {
+  if (!cropState || !draft) return;
   const { photo, box } = cropState;
   if (box.w * photo.width < 28 || box.h * photo.height < 28) {
     toast('枠が小さすぎます。もう少し広げてください。');
@@ -368,42 +429,61 @@ async function acceptCrop() {
 }
 
 async function saveDraft() {
+  const my = draft;
+  if (!my || my.saving || my.photos.length === 0) return;
   const btn = $('regSave');
-  btn.disabled = true;
+  const old = my.item;
+  const typed = $('regName').value.trim();
+  my.saving = true;
+  renderDraft();
   try {
     await ensureEngine();
-    const old = draft.item;
-    const name = $('regName').value.trim() || (old ? old.name : '品物 ' + new Date().toLocaleDateString('ja-JP'));
     btn.textContent = '読み取り中…';
+    const fresh = my.photos.filter((p) => !p.saved);
     const views = [];
     const photos = [];
-    const fresh = draft.photos.filter((p) => !p.saved).length;
-    let done = 0;
-    for (const p of draft.photos) {
-      if (p.saved) {
-        views.push(p.view);
-        photos.push(p.saved);
-        continue;
-      }
-      btn.textContent = '読み取り中… ' + (++done) + '/' + fresh;
+    for (const p of fresh) {
+      btn.textContent = '読み取り中… ' + (photos.length + 1) + '/' + fresh.length;
       views.push(await embedView(p.canvas, p.box));
       photos.push({ blob: await canvasToBlob(p.canvas, 0.85), box: p.box, w: p.canvas.width, h: p.canvas.height });
     }
-    await saveItem(old
-      ? { ...old, name, photos, views }
-      : {
-        id: String(Date.now()) + '-' + Math.random().toString(36).slice(2, 8),
-        name, createdAt: Date.now(), photos, views, negatives: [],
+    if (old) {
+      // 開いてから保存するまでに「これだ！」や「違う」で増えた分を消さないよう、今の内容に、変えた所だけを当てる
+      const saved = await updateItem(old.id, (now) => {
+        const nextPhotos = [...now.photos];
+        const nextViews = [...now.views];
+        for (const key of my.removed) {
+          const i = nextPhotos.findIndex((p) => photoKey(p) === key);
+          if (i < 0) continue;
+          nextPhotos.splice(i, 1);
+          nextViews.splice(i, 1);
+        }
+        return {
+          ...now,
+          name: typed && typed !== old.name ? typed : now.name,
+          photos: [...nextPhotos, ...photos],
+          views: [...nextViews, ...views],
+        };
       });
-    if (old) toast('「' + name + '」の写真を ' + photos.length + ' 枚にしました。');
+      if (!saved) throw new Error('この品物は、もう削除されています');
+      toast('「' + saved.name + '」の写真を ' + saved.photos.length + ' 枚にしました。');
+    } else {
+      await saveItem({
+        id: String(Date.now()) + '-' + Math.random().toString(36).slice(2, 8),
+        name: typed || '品物 ' + new Date().toLocaleDateString('ja-JP'),
+        createdAt: Date.now(), photos, views, negatives: [],
+      });
+    }
     try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch { /* 任意 */ }
     draft = null;
-    renderHome();
+    renderHome().catch((e) => toast('一覧を出せませんでした：' + e.message));
   } catch (e) {
     toast('保存できませんでした：' + e.message);
   } finally {
+    my.saving = false;
     btn.textContent = '保存する';
-    btn.disabled = !draft || draft.photos.length === 0;
+    if (draft === my) renderDraft();
+    else $('regBack').disabled = $('regName').disabled = false;
   }
 }
 
@@ -432,63 +512,143 @@ async function startSearch(id) {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (Ctx) { audio = audio || new Ctx(); audio.resume(); }
   } catch { audio = null; }
-  const item = await getItem(id);
-  if (!item) { toast('品物が見つかりません。'); return; }
-  show('search');
-  $('searchName').textContent = item.name + ' を探す';
-  $('status').textContent = '準備中…';
-  $('found').hidden = true;
-  $('stillCanvas').hidden = true;
-  $('searchVideo').hidden = false;
-  $('torch').hidden = true;
-  $('meterBar').style.width = '0';
-  clearOverlay();
-
-  session = {
-    item,
+  stopSession(); // 素早く2回押したときなど、前の探索が残らないように
+  const my = {
+    item: null,
     running: true,
-    paused: false,
+    sheet: false, // 「これですか？」を出している
+    still: false, // 「写真で試す」の写真を出している
+    stillTurn: 0,
+    cameraFailed: false,
+    broken: false, // AI がエラーで止まった
+    stream: null,
+    openedAt: 0,
     sens: session ? session.sens : 'mid',
     long: WHOLE_LONG,
+    slow: [],
     count: 0,
     history: [],
     scores: [],
     profile: null,
+    wantWake: false,
     wake: null,
     current: null,
-    video: true,
+    foundFrame: null,
   };
-  const my = session;
+  session = my;
+  show('search');
+  $('searchName').textContent = '';
+  $('status').textContent = '準備中…';
+  $('found').hidden = true;
+  $('stillCanvas').hidden = true;
+  $('searchVideo').hidden = false;
+  $('meterBar').style.width = '0';
+  updateCamBack(my);
+  clearOverlay();
   markSens();
+
   try {
+    const item = await getItem(id);
+    if (!my.running) return;
+    if (!item) { toast('品物が見つかりません。'); endSearch(); return; }
+    my.item = item;
+    $('searchName').textContent = item.name + ' を探す';
     await ensureEngine();
-    my.profile = buildProfile(item.views, item.negatives || [], { head: useHead(item) });
+    if (!my.running) return;
+    my.profile = await profileOf(item);
   } catch (e) {
-    $('status').textContent = 'AI を準備できませんでした：' + e.message;
+    if (my.running) $('status').textContent = 'AI を準備できませんでした：' + e.message;
     return;
   }
-  if (!my.running) return;
-  try {
-    await openCamera($('searchVideo'));
-    setupTorch();
-    try { if (navigator.wakeLock) my.wake = await navigator.wakeLock.request('screen'); } catch { /* 任意 */ }
-    if (!my.running) { stopCamera(); return; }
-    $('status').textContent = 'ゆっくり動かしてください';
-    loop(my);
-  } catch (e) {
-    my.video = false;
-    $('status').textContent = cameraMessage(e) + ' 「写真で試す」も使えます。';
-  }
+  if (my.running) loop(my);
+}
+
+function profileOf(item) {
+  if (item.views.length === 0) return Promise.reject(new Error('この品物の写真の読み取り結果がありません'));
+  return makeProfile(item.views, item.negatives, { head: useHead(item) });
+}
+
+// 探索を1つ止める。カメラと、画面を消さない設定は、その探索が持っている分だけを片づける
+function stopSession() {
+  const my = session;
+  if (!my || !my.running) return;
+  my.running = false;
+  if (my.wake) my.wake.release().catch(() => {});
+  my.wake = null;
+  if (my.stream && my.stream === stream) stopCamera();
+  my.stream = null;
 }
 
 function endSearch() {
-  if (session) {
-    session.running = false;
-    if (session.wake) session.wake.release().catch(() => {});
-  }
-  stopCamera();
+  stopSession();
   clearOverlay();
   renderHome();
+}
+
+// 画面を消さない設定。アプリから離れると外れるので、戻ったときにも呼ぶ
+async function holdWake(my) {
+  if (!navigator.wakeLock || !my.running || (my.wake && my.wake.released === false)) return;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    if (!my.running) { lock.release().catch(() => {}); return; }
+    const old = my.wake;
+    my.wake = lock;
+    if (old && old !== lock) old.release().catch(() => {});
+  } catch { /* 任意 */ }
+}
+
+async function openSearchCamera(my) {
+  try {
+    const mine = await openCamera($('searchVideo'), () => my.running);
+    if (!mine || !my.running) return;
+    my.stream = mine;
+    my.openedAt = performance.now();
+    setupTorch();
+    my.wantWake = true;
+    holdWake(my);
+    if (!my.still && !my.sheet) $('status').textContent = 'ゆっくり動かしてください';
+  } catch (e) {
+    if (my.running) cameraFailed(my, cameraMessage(e));
+  }
+}
+
+function cameraFailed(my, message) {
+  my.cameraFailed = true;
+  my.stream = null;
+  if (!my.still && !my.sheet) $('status').textContent = message + ' 「写真で試す」も使えます。';
+  updateCamBack(my);
+}
+
+function updateCamBack(my) {
+  const btn = $('camBack');
+  btn.hidden = !(my.still || my.cameraFailed || my.broken);
+  btn.textContent = my.still ? 'カメラに戻る' : my.broken ? 'もう一度調べる' : 'カメラを開き直す';
+}
+
+// 「写真で試す」の写真を片づけて、カメラの映像に戻る（カメラやAIが止まっていれば、やり直す）
+async function backToCamera() {
+  const my = session;
+  if (!my || !my.running || !my.profile) return;
+  my.stillTurn++; // 写真を調べている途中なら、やめさせる
+  my.still = false;
+  my.sheet = false;
+  my.cameraFailed = false;
+  my.history = [];
+  $('stillCanvas').hidden = true;
+  $('searchVideo').hidden = false;
+  $('meterBar').style.width = '0';
+  $('status').textContent = my.stream ? 'ゆっくり動かしてください' : '準備中…';
+  clearOverlay();
+  if (my.broken) {
+    try { await ensureEngine(); } catch (e) {
+      if (my.running) $('status').textContent = 'AI を準備できませんでした：' + e.message;
+      return;
+    }
+    if (!my.running || !my.broken) return;
+    my.broken = false;
+    loop(my);
+  }
+  updateCamBack(my);
 }
 
 function markSens() {
@@ -508,12 +668,16 @@ function setupTorch() {
 
 async function toggleTorch() {
   if (!stream) return;
-  const track = stream.getVideoTracks()[0];
+  const mine = stream;
+  const want = !torchOn;
+  const btn = $('torch');
+  btn.disabled = true;
   try {
-    torchOn = !torchOn;
-    await track.applyConstraints({ advanced: [{ torch: torchOn }] });
-    $('torch').textContent = torchOn ? 'ライト消' : 'ライト';
-  } catch { toast('ライトを切り替えられませんでした。'); }
+    await mine.getVideoTracks()[0].applyConstraints({ advanced: [{ torch: want }] });
+    if (stream !== mine) return; // 待っている間にカメラを閉じた
+    torchOn = want;
+    btn.textContent = torchOn ? 'ライト消' : 'ライト';
+  } catch { toast('ライトを切り替えられませんでした。'); } finally { btn.disabled = false; }
 }
 
 const snap = document.createElement('canvas');
@@ -528,11 +692,32 @@ function takeSnapshot(video) {
   return snap;
 }
 
+// カメラが開いているかを確かめる。開いていなければ開き、すぐ調べられるときだけ true を返す
+async function cameraReady(my) {
+  const track = my.stream && my.stream.getVideoTracks()[0];
+  if (track && track.readyState !== 'ended') return true;
+  if (my.cameraFailed) { await sleep(200); return false; }
+  if (my.stream) {
+    // 途中でカメラが止まった（別のアプリに使われた、など）。最後の1枚を調べ続けないよう、開き直す
+    if (document.visibilityState !== 'visible') { await sleep(300); return false; }
+    clearOverlay();
+    $('meterBar').style.width = '0';
+    if (performance.now() - my.openedAt < 3000) { cameraFailed(my, 'カメラが止まりました。'); return false; }
+    $('status').textContent = 'カメラが止まったので、開き直しています…';
+    my.history = [];
+    my.stream = null;
+  }
+  await openSearchCamera(my);
+  return false;
+}
+
 async function loop(my) {
   const video = $('searchVideo');
   let tick = 0;
   while (my.running) {
-    if (my.paused || video.readyState < 2 || !video.videoWidth) { await sleep(120); continue; }
+    if (my.sheet || my.still) { await sleep(120); continue; }
+    if (!(await cameraReady(my))) continue;
+    if (video.readyState < 2 || !video.videoWidth) { await sleep(120); continue; }
     const frame = takeSnapshot(video);
     const region = tick++ % 2 === 0 ? FULL : CENTER;
     let scan;
@@ -542,10 +727,14 @@ async function loop(my) {
         maxCandidates: region === FULL && my.long === WHOLE_LONG ? 2 : 1,
       });
     } catch (e) {
-      $('status').textContent = '判定でエラーが起きました：' + e.message;
+      if (!my.running) return;
+      my.broken = true;
+      if (!my.still) $('status').textContent = '判定でエラーが起きました：' + e.message;
+      updateCamBack(my);
       return;
     }
     if (!my.running) return;
+    if (my.sheet || my.still) continue; // 調べている間に「写真で試す」へ移った。この結果は使わない
     my.count++;
     adaptSpeed(my, scan.ms);
     drawScan(scan, video.videoWidth, video.videoHeight, 'cover');
@@ -554,9 +743,14 @@ async function loop(my) {
   }
 }
 
-// 遅い端末では入力を小さくして、かざす動きに付いていけるようにする
+// 遅い端末では入力を小さくして、かざす動きに付いていけるようにする。
+// 始めの1回だけ遅い、ということがよくあるので、新しい6回のうち3回遅かったときだけ下げる
 function adaptSpeed(my, ms) {
-  if (ms > 2600 && my.long > 252) my.long = my.long > 294 ? 294 : 252;
+  my.slow.push(ms > 2600);
+  if (my.slow.length > 6) my.slow.shift();
+  if (my.long <= 252 || my.slow.filter(Boolean).length < 3) return;
+  my.long = my.long > 294 ? 294 : 252;
+  my.slow = [];
 }
 
 function judge(my, scan, frame) {
@@ -591,7 +785,7 @@ function judge(my, scan, frame) {
 }
 
 function showFound(my, top, frame) {
-  my.paused = true;
+  my.sheet = true;
   my.current = top;
   // 印を描く前の映像を取っておく（「これだ！」で覚える・「違う」で覚えるときに使う）
   const clean = document.createElement('canvas');
@@ -617,23 +811,32 @@ function showFound(my, top, frame) {
 
 async function answerNo() {
   const my = session;
-  if (!my) return;
+  if (!my || !my.running) return;
   $('found').hidden = true;
-  if (my.current) {
+  const { current, foundFrame, stillTurn } = my;
+  my.current = null;
+  if (current) {
     // この枠のあたりを「違う物」として覚える（次回の探索にも残す）
-    const item = my.item;
+    $('status').textContent = '違う物として覚えています…';
     try {
-      const negative = await embedNegative(my.foundFrame || $('foundCanvas'), my.current.box);
-      item.negatives = [...(item.negatives || []), negative];
-      my.profile = buildProfile(item.views, item.negatives, { head: useHead(item) });
-      await saveItem(item);
+      const negative = await embedNegative(foundFrame || $('foundCanvas'), current.box);
+      const add = (item) => ({ ...item, negatives: [...item.negatives, negative].slice(-MAX_NEGATIVES) });
+      let item = add(my.item);
+      try {
+        // 今の内容に足す（探し始めたあとに増えた写真などを消さないため）。削除された品物は作り直さない
+        item = (await updateItem(my.item.id, add)) || item;
+      } catch { /* 保存できなくても、この探索では使う */ }
+      if (!my.running) return;
+      my.profile = await profileOf(item);
+      my.item = item;
     } catch { /* 覚えられなくても探索は続ける */ }
   }
+  if (!my.running || my.stillTurn !== stillTurn) return; // 待っている間に、やめたか、別の写真を選んだ
   my.history = [];
-  my.current = null;
-  my.paused = false;
+  my.sheet = false;
   clearOverlay();
-  $('status').textContent = my.video ? 'ゆっくり動かしてください' : '写真で試せます';
+  // 写真で試していたときは、写真のまま止めておく（裏でカメラの判定を始めない）
+  $('status').textContent = my.still ? '違う物として覚えました。別の写真で試すか、カメラに戻れます' : 'ゆっくり動かしてください';
 }
 
 // 「これだ！」のとき、見つかったときの姿を見本に足す。部屋の明るさや遠さで映った姿なので、次に探すときの手がかりになる
@@ -643,44 +846,66 @@ async function learnFound(my) {
   if (!top || !frame) return false;
   const view = await embedView(frame, top.box);
   const blob = await canvasToBlob(frame, 0.85);
-  const item = await getItem(my.item.id);
-  if (!item) return false;
-  const photos = [...item.photos, { blob, box: { ...top.box }, w: frame.width, h: frame.height, learned: true, at: Date.now() }];
-  const views = [...item.views, view];
-  while (photos.filter((p) => p.learned).length > MAX_LEARNED) {
-    const i = photos.findIndex((p) => p.learned);
-    photos.splice(i, 1);
-    views.splice(i, 1);
-  }
-  await saveItem({ ...item, photos, views });
-  return true;
+  const saved = await updateItem(my.item.id, (item) => {
+    const photos = [...item.photos, { blob, box: { ...top.box }, w: frame.width, h: frame.height, learned: true, at: Date.now() }];
+    const views = [...item.views, view];
+    while (photos.filter((p) => p.learned).length > MAX_LEARNED) {
+      const i = photos.findIndex((p) => p.learned);
+      photos.splice(i, 1);
+      views.splice(i, 1);
+    }
+    return { ...item, photos, views };
+  });
+  return !!saved;
 }
 
 // ---------- 写真で試す（カメラがないPCでも確かめられる） ----------
 async function tryStill(file) {
   const my = session;
-  if (!my || !my.profile) return;
-  my.paused = true;
-  const bmp = await createImageBitmap(file);
-  const still = shrinkToCanvas(bmp, bmp.width, bmp.height);
-  bmp.close();
+  if (!my || !my.running) return;
+  if (!my.profile) { toast('まだ準備中です。少し待ってから選んでください。'); return; }
+  const turn = ++my.stillTurn;
+  const current = () => my.running && my.stillTurn === turn; // やめた・別の写真を選んだ・カメラに戻った、でないか
+  const before = my.still;
+  const beforeText = $('status').textContent;
+  my.still = true; // 読んでいる間に、カメラの判定が割り込まないように
+  my.sheet = false;
+  my.current = null;
+  $('found').hidden = true;
+  let still;
+  try {
+    still = await pickerToCanvas(file);
+  } catch {
+    if (!current()) return;
+    my.still = before;
+    $('status').textContent = before ? 'その写真は読めませんでした' : beforeText;
+    toast('その写真は読めませんでした。');
+    return;
+  }
+  if (!current()) return;
   const view = $('stillCanvas');
   view.width = still.width;
   view.height = still.height;
   view.getContext('2d').drawImage(still, 0, 0);
   view.hidden = false;
   $('searchVideo').hidden = true;
-  my.video = false;
+  updateCamBack(my);
   clearOverlay();
   const threshold = SENSITIVITY[my.sens].fixed;
   let best = null;
   const regions = [FULL, ...CORNERS];
-  for (let i = 0; i < regions.length; i++) {
-    $('status').textContent = '調べています… ' + (i + 1) + '/' + regions.length;
-    $('meterBar').style.width = Math.round(((i + 1) / regions.length) * 100) + '%';
-    const scan = await scanRegion(still, regions[i], my.profile, { maxCandidates: 2 });
-    if (i === 0) drawScan(scan, still.width, still.height, 'contain');
-    if (scan.results[0] && (!best || scan.results[0].score > best.score)) best = scan.results[0];
+  try {
+    for (let i = 0; i < regions.length; i++) {
+      $('status').textContent = '調べています… ' + (i + 1) + '/' + regions.length;
+      $('meterBar').style.width = Math.round(((i + 1) / regions.length) * 100) + '%';
+      const scan = await scanRegion(still, regions[i], my.profile, { maxCandidates: 2 });
+      if (!current()) return;
+      if (i === 0) drawScan(scan, still.width, still.height, 'contain');
+      if (scan.results[0] && (!best || scan.results[0].score > best.score)) best = scan.results[0];
+    }
+  } catch (e) {
+    if (current()) $('status').textContent = '判定でエラーが起きました：' + e.message;
+    return;
   }
   if (best && best.score >= threshold) {
     drawBox(best.box, still.width, still.height, 'contain', '#38c172');
@@ -692,22 +917,48 @@ async function tryStill(file) {
 }
 
 // ---------- バックアップ ----------
+// 書き出す中身を作るのに時間がかかると、押した操作とみなされなくなり、共有の画面を開けないことがある。
+// そのときは作ったファイルを取っておき、もう一度押してもらう
+let prepared = null;
+function dropPrepared() {
+  prepared = null;
+  $('exportBtn').textContent = 'ファイルに書き出す';
+}
+
 async function exportBackup() {
-  const items = await listItems();
-  if (items.length === 0) { toast('まだ品物が登録されていません。'); return; }
   const btn = $('exportBtn');
   btn.disabled = true;
   try {
-    const data = await toBackup(items);
-    const file = new File([JSON.stringify(data)], backupFileName(), { type: 'application/json' });
+    if (!prepared) {
+      const items = await listItems();
+      if (items.length === 0) { toast('まだ品物が登録されていません。'); return; }
+      btn.textContent = '準備しています…';
+      const { data, skipped } = await toBackup(items, getItem);
+      if (data.items.length === 0) throw new Error('写真を読めませんでした');
+      prepared = {
+        file: new File([JSON.stringify(data)], backupFileName(), { type: 'application/json' }),
+        note: data.items.length + ' 件',
+        warn: skipped ? '（読めない写真 ' + skipped + ' 枚は入っていません）' : '',
+      };
+    }
+    const ready = prepared; // 一覧の描き直しで prepared が消えても続けられるように
+    const { file, note, warn } = ready;
     // スマホでは共有の画面から保存先（ファイル・ドライブなど）を選べる。使えないときはダウンロード
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
       try {
         await navigator.share({ files: [file], title: '物探しカメラのバックアップ' });
-        toast(items.length + ' 件を書き出しました。');
+        dropPrepared();
+        toast(note + 'を書き出しました。' + warn);
         return;
       } catch (e) {
-        if (e && e.name === 'AbortError') return; // やめた
+        if (e && e.name === 'AbortError') { dropPrepared(); return; } // やめた
+        if (e && e.name === 'NotAllowedError' && !ready.asked) {
+          ready.asked = true;
+          prepared = ready;
+          btn.textContent = '保存先を選ぶ';
+          toast('準備ができました。「保存先を選ぶ」を押してください。');
+          return;
+        }
       }
     }
     const a = document.createElement('a');
@@ -717,8 +968,10 @@ async function exportBackup() {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-    toast(items.length + ' 件を「' + file.name + '」に書き出しました。');
+    dropPrepared();
+    toast(note + 'を「' + file.name + '」に書き出しました。' + warn);
   } catch (e) {
+    dropPrepared();
     toast('書き出せませんでした：' + e.message);
   } finally {
     btn.disabled = false;
@@ -742,28 +995,35 @@ async function importBackup(file) {
   if (!window.confirm(msg)) return;
   const total = items.reduce((n, it) => n + it.photos.length, 0);
   let done = 0;
+  let restored = 0;
+  let skipped = 0; // 開けなかった写真。その写真だけ飛ばして、ほかは戻す
   try {
     await ensureEngine();
     $('loading').hidden = false;
     for (const it of items) {
+      const photos = [];
       const views = [];
       for (const p of it.photos) {
         $('loadingText').textContent = '戻しています… ' + (done + 1) + '/' + total + ' 枚';
         $('loadingBar').style.width = Math.round((done / total) * 100) + '%';
-        const bmp = await createImageBitmap(p.blob);
+        done++;
+        const bmp = await createImageBitmap(p.blob).catch(() => null);
+        if (!bmp) { skipped++; continue; }
         try {
           views.push(await embedView(bmp, p.box));
+          photos.push(p);
         } finally {
           bmp.close();
         }
-        done++;
       }
-      await saveItem({ ...it, views });
+      if (photos.length === 0) continue;
+      await saveItem({ ...it, photos, views });
+      restored++;
     }
     try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch { /* 任意 */ }
-    toast(items.length + ' 件の品物を戻しました。');
+    toast(restored + ' 件の品物を戻しました。' + (skipped ? '（開けない写真 ' + skipped + ' 枚は飛ばしました）' : ''));
   } catch (e) {
-    toast('途中で止まりました（' + done + '/' + total + ' 枚）：' + e.message);
+    toast('途中で止まりました（' + items.length + ' 件のうち ' + restored + ' 件は戻しました）：' + e.message);
   } finally {
     $('loading').hidden = true;
     renderHome();
@@ -858,7 +1118,11 @@ function bind() {
     const f = ev.target.files[0];
     ev.target.value = '';
     if (!f) return;
-    try { openCrop(await pickerToCanvas(f)); } catch { toast('その写真は読めませんでした。'); }
+    const from = moves;
+    try {
+      const c = await pickerToCanvas(f);
+      if (from === moves && draft && !draft.saving) openCrop(c); // 待っている間に戻っていたら開かない
+    } catch { if (from === moves) toast('その写真は読めませんでした。'); }
   };
   $('regSave').onclick = saveDraft;
   $('shootBack').onclick = () => { stopCamera(); show('register'); };
@@ -887,19 +1151,18 @@ function bind() {
   $('foundYes').onclick = async () => {
     const my = session;
     const name = my ? my.item.name : '';
-    const learning = my ? learnFound(my).catch(() => false) : Promise.resolve(false);
+    const learning = my && my.running ? learnFound(my).catch(() => false) : Promise.resolve(false);
     endSearch();
     toast('「' + name + '」が見つかりました！');
     if (await learning) {
       toast('「' + name + '」が見つかりました！ 見つかったときの姿を覚えました（次から見つけやすくなります）。');
-      if (!$('home').hidden) renderHome();
+      if (!$('home').hidden) refreshHome();
     }
   };
   $('foundNo').onclick = answerNo;
-  document.addEventListener('visibilitychange', async () => {
-    if (document.visibilityState === 'visible' && session && session.running && session.wake && navigator.wakeLock) {
-      try { session.wake = await navigator.wakeLock.request('screen'); } catch { /* 任意 */ }
-    }
+  $('camBack').onclick = backToCamera;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && session && session.running && session.wantWake) holdWake(session);
   });
 }
 

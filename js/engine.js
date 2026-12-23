@@ -7,8 +7,18 @@ const waiting = new Map();
 let progressFn = null;
 let readyPromise = null;
 
+// 係を捨てる。次の loadEngine で作り直す（失敗したままにすると、電波が戻っても使えないため）
+function dropWorker(error) {
+  if (worker) worker.terminate();
+  worker = null;
+  readyPromise = null;
+  for (const w of waiting.values()) w.reject(error);
+  waiting.clear();
+}
+
 function call(msg, transfer) {
   return new Promise((resolve, reject) => {
+    if (!worker) { reject(new Error('AI の準備ができていません')); return; }
     const id = ++seq;
     waiting.set(id, { resolve, reject });
     worker.postMessage({ ...msg, id }, transfer || []);
@@ -18,7 +28,8 @@ function call(msg, transfer) {
 export function loadEngine(onProgress) {
   progressFn = onProgress || progressFn;
   if (readyPromise) return readyPromise;
-  worker = new Worker(new URL('./worker.js', import.meta.url));
+  const mine = new Worker(new URL('./worker.js', import.meta.url));
+  worker = mine;
   worker.onmessage = (ev) => {
     const m = ev.data;
     if (m.type === 'progress') { if (progressFn) progressFn(m.value, m.note); return; }
@@ -27,11 +38,19 @@ export function loadEngine(onProgress) {
     waiting.delete(m.id);
     if (m.ok) w.resolve(m.result); else w.reject(new Error(m.error));
   };
+  let ready = false;
   worker.onerror = (e) => {
-    for (const w of waiting.values()) w.reject(new Error(e.message || '計算係でエラー'));
-    waiting.clear();
+    console.error('worker.js', e.message);
+    if (worker !== mine) return;
+    dropWorker(new Error(ready ? 'AI が止まりました。もう一度お試しください' : 'AI の部品を読めませんでした。電波の良い所でもう一度お試しください'));
   };
-  readyPromise = call({ type: 'init' });
+  readyPromise = call({ type: 'init' }).then(
+    (info) => { ready = true; return info; },
+    (e) => {
+      if (worker === mine) dropWorker(e);
+      throw e;
+    },
+  );
   return readyPromise;
 }
 

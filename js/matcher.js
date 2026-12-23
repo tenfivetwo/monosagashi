@@ -2,6 +2,8 @@
 
 const MAX_FG_PER_VIEW = 220;
 const MAX_BG = 400;
+export const DIM = 384; // DINOv2 small の特徴の長さ（1マス分）
+export const MAX_NEGATIVES = 10; // 「違う」の記録は新しい10個だけ使う
 const MAX_BG_HEAD = 1500; // 判定役の学習に使う「違う側」のマスの上限
 
 // 判定役：マスの特徴から「この品物か、そうでないか」を出す小さな仕組み（ロジスティック回帰）。
@@ -135,7 +137,7 @@ export function buildProfile(views, extraNegatives = [], opts = {}) {
   });
 
   // 新しく教わった分を優先して、最大 640 マス（切り抜き 10 回分）だけ覚える
-  const negAll = concat(extraNegatives.slice(-10));
+  const negAll = concat(extraNegatives.slice(-MAX_NEGATIVES));
   const negatives = thin(negAll, negAll.length / dim, dim, 640);
 
   const fgAll = concat(outViews.map((v) => v.fg));
@@ -301,9 +303,9 @@ export function verifyCrop(crop, profile) {
   const top = sorted.slice(0, quarter);
   const precision = top.reduce((s, v) => s + v, 0) / top.length;
 
-  // 判定役が「品物」と見たマス（上位4分の1の平均）
+  // 判定役が「品物」と見たマス（上位4分の1の平均）。最後の点に足さない設定（重み 0）のときは計算しない
   let headTop = null;
-  if (profile.head) {
+  if (profile.head && HEAD.scoreWeight !== 0) {
     const probs = new Float32Array(n);
     for (let i = 0; i < n; i++) probs[i] = headProb(profile.head, patches.subarray(i * dim, (i + 1) * dim), dim);
     const ps = Array.from(probs).sort((a, b) => b - a).slice(0, quarter);

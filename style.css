@@ -99,7 +99,15 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--warn); outl
 .copyright { margin: 28px 0 8px; color: var(--sub); font-size: 12px; line-height: 1.6; text-align: center; }
 
 .cropPage { display: flex; flex-direction: column; align-items: center; }
-.cropCanvas { max-width: 100%; touch-action: none; border-radius: 8px; }
+.cropCanvas { max-width: 100%; touch-action: none; border-radius: 8px; flex: none; }
+/* スマホを横にしたとき。上下の帯を左右に移して、枠を合わせる絵を大きく出す */
+@media (orientation: landscape) and (max-height: 480px) {
+  #crop { flex-direction: row; }
+  #crop .bar { flex-direction: column; align-items: flex-start; width: calc(128px + env(safe-area-inset-left)); border-bottom: 0; padding-left: max(env(safe-area-inset-left), 12px); padding-right: 4px; }
+  #crop .bar h1 { font-size: 14px; }
+  #crop .foot { display: flex; align-items: center; width: calc(128px + env(safe-area-inset-right)); border-top: 0; padding: 12px max(env(safe-area-inset-right), 12px) 12px 4px; }
+  #crop .foot button { font-size: 15px; padding: 8px 4px; }
+}
 
 .dark { background: #000; color: #fff; }
 .cam { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }

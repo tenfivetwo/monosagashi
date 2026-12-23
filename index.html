@@ -77,7 +77,7 @@
   <header class="bar"><button id="cropBack" class="plain" type="button" aria-label="戻る">←</button><h1>品物を枠で囲む</h1></header>
   <main class="page cropPage">
     <canvas id="cropCanvas" class="cropCanvas"></canvas>
-    <p class="note">枠の角や中をドラッグして、品物がぴったり入るようにします。</p>
+    <p id="cropNote" class="note">枠の角や中をドラッグして、品物がぴったり入るようにします。</p>
   </main>
   <div class="foot"><button id="cropOk" class="primary wide" type="button">この枠で追加</button></div>
 </section>
@@ -102,6 +102,7 @@
         <button type="button" data-sens="high">敏感</button>
       </div>
       <button id="stillPick" class="ghost" type="button">写真で試す</button>
+      <button id="camBack" class="ghost" type="button" hidden>カメラに戻る</button>
       <input id="stillFile" type="file" accept="image/*" hidden>
     </div>
   </div>

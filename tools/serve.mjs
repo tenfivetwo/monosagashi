@@ -33,7 +33,8 @@ function inside(base, file) {
 }
 
 createServer(async (req, res) => {
-  const path = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+  let path;
+  try { path = decodeURIComponent(new URL(req.url, 'http://x').pathname); } catch { res.writeHead(400).end('bad request'); return; }
   let file;
   if (imagesDir && path.startsWith('/test-images/')) {
     file = normalize(join(imagesDir, path.slice('/test-images/'.length)));

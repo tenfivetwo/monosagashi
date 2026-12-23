@@ -17,7 +17,8 @@ async function fetchModel(onProgress) {
     const hit = await cache.match(MODEL_URL);
     if (hit) return new Uint8Array(await hit.arrayBuffer());
   }
-  const res = await fetch(MODEL_URL);
+  let res;
+  try { res = await fetch(MODEL_URL); } catch { throw new Error('モデルを読めませんでした。電波の良い所でもう一度お試しください'); }
   if (!res.ok) throw new Error('モデルを読めませんでした（' + res.status + '）');
   const total = Number(res.headers.get('Content-Length')) || 24446700;
   const reader = res.body.getReader();
